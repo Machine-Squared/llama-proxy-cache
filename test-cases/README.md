@@ -38,7 +38,7 @@ doctest and 2 ignored doc tests) run in the same suites under
 ## How to run
 
 ```sh
-cargo test --workspace        # full regression suite (413 tests incl. 1 doctest + 2 ignored, ~3 s)
+cargo test --workspace        # full regression suite (417 tests incl. 1 doctest + 2 ignored, ~3 s)
 cargo test --lib              # 163 lpcache unit tests only
 cargo test -p lpcache-plugins # 116 plugin library unit tests
 cargo test --test api         # 87 API integration tests
@@ -79,7 +79,7 @@ client-disconnect behaviour.
 | Result cache plugin (Rust-only feature) | 20 plugin unit + 8 E2E tests (7 result-cache, incl. `cache_streaming` and `no-cache` header bypass + 1 blocklist-over-cache chain) |
 | Plugin system (`PLUGINS` env/flag, `lpcache-plugins` registry) | 6 `PLUGINS` config tests + 10 registry tests + 8 plugin `factory_*` tests; E2E state is built via `load_prefilters` / `load_request_loggers` |
 | Per-backend `kv_cache` flag (Rust-only feature) | `backends_kv_cache_flag` (config), `acquire_excluding_respects_kv_flag` / `restore_prefers_kv_enabled_backend` / `restore_skipped_when_no_kv_enabled_backend` (unit), `kv_cache_disabled_backend_never_saves_or_restores` / `kv_cache_disabled_backend_skips_stream_save` / `kv_restore_prefers_kv_enabled_backend` (E2E) |
-| Skip redundant restores — per-slot last-KV tracking (Rust-only feature) | `restore_skipped_when_slot_already_running_key` / `save_updates_last_kv_tracking` / `failed_restore_forgets_last_kv_tracking` (unit) + the E2E assertions in `dead_backend_traffic_fails_over_to_live_backend`, `kv_restore_prefers_kv_enabled_backend`, `restore_works_after_prune_and_pruned_key_falls_back`, `restore_touches_lru_timestamp_so_prune_keeps_hot_entry` and `restore_rejected_cleans_up_stale_meta` |
+| Skip redundant restores — per-slot last-KV tracking (Rust-only feature) | `restore_skipped_when_slot_already_running_key` / `save_updates_last_kv_tracking` / `failed_restore_forgets_last_kv_tracking` (unit) + `end_request_forgets_kv_belief_after_untracked_run` / `end_request_keeps_kv_belief_on_restore_save_or_matching_key` / `end_request_clears_kv_belief_when_save_does_not_land` (belief invalidation) + the E2E assertions in `dead_backend_traffic_fails_over_to_live_backend`, `kv_restore_prefers_kv_enabled_backend`, `restore_works_after_prune_and_pruned_key_falls_back`, `restore_touches_lru_timestamp_so_prune_keeps_hot_entry`, `restore_rejected_cleans_up_stale_meta` and `untracked_small_request_does_not_leave_a_stale_restore_behind` |
 | Request log (`REQUEST_LOG*` env/flags or a `request_log` spec in `PLUGINS`, Rust-only feature) | 3 config tests + 14 plugin unit tests (section 11) + 5 E2E tests (`request_log_writes_xlf_record` — incl. the performance fields, `request_log_stream_request_counts_delivered_bytes`, `request_log_logs_failed_request_without_pipeline`, `request_log_rotates_and_bounds_keep`, `request_log_stream_writes_perf_fields`) |
 | Dashboard plugin (`dashboard` spec in `PLUGINS`, Rust-only feature) | 22 plugin unit tests (counters — incl. the process resource metrics (CPU ms / disk bytes / peak RAM), the `?backend` filter (index scopes + the `cached`, `coalesced` and `coalesced_groups` scopes), per-scope recent rings, the series percentiles (per-request and overall p50/p95, incl. the coarsening merge), `?since` range scoping, bucket pruning/coarsening, chart rendering, the backends table's drain flag, self-contained HTML) + 7 E2E tests |
 | KV cache save auto-retry (`SAVE_RETRIES` / `SAVE_RETRY_DELAY_MS`, Rust-only feature) | `save_after_retries_until_success`, `save_after_retries_exhausted_propagates_error`, `save_after_retries_exhausted_500_returns_false`, `save_after_no_retry_when_retries_disabled` (unit), `save_retry_env_and_cli` (config) |
@@ -89,7 +89,7 @@ client-disconnect behaviour.
 | KV-cache pin control (`POST /_control/meta/pin|unpin`, Rust-only feature) | `set_pinned_roundtrip_and_missing_key` / `meta_without_pinned_field_deserializes_unpinned` / `prune_meta_never_removes_pinned_and_excludes_them_from_bound` (unit), `pin_endpoint_protects_entry_from_lru_prune` / `pin_endpoint_rejects_malformed_body` / `dashboard_kv_cache_rows_carry_the_full_key_for_pin_control` (E2E) |
 | Payload-log plugin (`REQUEST_PAYLOAD_DIR` / a `payload_log` spec, Rust-only feature) | `request_payload_dir_env_and_spec` / `request_payload_dir_cli` (config), `load_payload_loggers_zero_one_many` (registry), `payload_log_writes_one_file_per_request` (E2E) |
 | PD disaggregation (per-backend `role`, `PD_*` flags, Rust-only feature) | `pd_pools_are_role_filtered` / `pd_kv_disabled_backend_excluded_from_its_pool` / `pd_pool_and_shared_nonempty_flags` / `pd_empty_pool_falls_open_to_fused_acquire` / `pd_role_accessor_reports_each_backend` (unit), `pd_disagg_prefills_then_decodes_with_kv_transfer` / `pd_fused_mode_matches_legacy_big_request` (E2E) |
-**Suite health (2026-12-08).** 413/413 passing + 2 ignored, clippy clean, ~3 s wall
+**Suite health (2026-12-28).** 417/417 passing + 2 ignored, clippy clean, ~3 s wall
 clock. Timing-sensitive tests use explicit delays with bounded 5 s waits.
 On 2026-12-08 the catalog and the doc set were synced with the
 already-landed PD (prefill/decode) disaggregation: the per-backend
@@ -104,7 +104,7 @@ and the dashboard PD columns. The same day the configurator
 (`lpcache-config`) was synced with the PD surface — the `[pd]` TOML
 section, the per-backend `role` field and the matching wizard / web /
 CLI entries — adding two unit tests (`pd_section_defaults_keys_and_export`,
-`role_validation_and_export`); the suite stands at 413 passing + 2
+`role_validation_and_export`); the suite stands at 417 passing + 2
 ignored. On 2026-11-30 the post-request KV save skip, the KV-cache pin control and
 the `payload_log` plugin landed. Two save-skip rules limit KV save API
 calls: `SKIP_SAVE_ON_SELF_RESTORE` (default on) skips the save when a

@@ -83,7 +83,13 @@ full prefill cost every time.
    (the proxy tracks the last key each slot loaded, via a successful
    restore or save), the restore call is skipped entirely
    (`restore_skipped ... reason=already_running`) — llama.cpp keeps the
-   slot's KV across requests. A backend entry in `BACKENDS` can set
+   slot's KV across requests. That belief is dropped the moment a request replaces the
+    slot's conversation without leaving a tracked KV state behind (a small
+    request below `BIG_THRESHOLD_WORDS`, a save that was skipped without
+    restoring, or one that failed) — logged as
+    `kv_belief_cleared g=(...) was=... reason=untracked_run` — so the skip
+    only ever happens while the slot really does still run the key.
+    A backend entry in `BACKENDS` can set
    `"kv_cache": false` (default `true`) to opt out: restores are only ever
    issued to slots of `kv_cache`-enabled backends, and a request served by
    a disabled backend neither saves its KV cache nor writes a meta file —

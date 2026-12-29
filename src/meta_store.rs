@@ -28,10 +28,12 @@
 //!
 //! Slot tags: `set_slot` / `clear_slot` mirror the slot manager's
 //! per-slot `last_kv` belief (updated at the same events — successful
-//! restore/save, failed or rejected restore). A tag is a *belief*, not
-//! ground truth: a small request that overwrites a slot's KV without a
-//! tracked save leaves the tag stale until the slot's next tracked
-//! restore/save (the same caveat as `last_kv` itself). A key running on
+//! restore/save, failed or rejected restore, and the belief a request
+//! leaves untracked, cleared by `SlotManager::end_request` in the
+//! request's cleanup). A tag is still a *belief*, not ground truth: llama.cpp
+//! may evict a slot's KV on its own, and a run that ends before the proxy's
+//! cleanup (a dropped connection during the response head) leaves the tag
+//! until the slot's next tracked restore/save. A key running on
 //! several slots has one tag per slot; `live_slot` / `live` resolve
 //! ties to the most recently tagged slot. Routing decisions never rely
 //! on the tags (key affinity still scans `last_kv` directly).

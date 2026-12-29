@@ -454,6 +454,72 @@ async fn small_requests_move_on_to_the_next_free_slot() {
 }
 
 #[tokio::test]
+async fn untracked_small_request_does_not_leave_a_stale_restore_behind() {
+    // One slot: the small request runs in the same llama.cpp slot as the big
+    // ones, so it replaces the conversation the big request left behind. The
+    // proxy must notice — a later request for the same big key has to restore
+    // for real instead of skipping the restore because it still *believes*
+    // the slot runs that key. A skipped restore against a slot that runs
+    // something else matches no prefix at all: llama.cpp re-prefills the whole
+    // prompt, which is exactly the cost the KV cache exists to avoid.
+    let (state, mock, _td) = make_state(1, None).await;
+    let app = router(state);
+    let big = words(600);
+    let key = expected_key(&big);
+    let body = |content: &str| {
+        json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{ "role": "user", "content": content }]
+        })
+    };
+
+    // 1. the big request: no meta yet -> no restore, it saves `key`
+    let resp = app
+        .clone()
+        .oneshot(post_json(&body(&big)))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    {
+        let calls = mock.state.calls.lock().await;
+        assert_eq!(calls.saves, vec![(0usize, kv_name(&key))]);
+        assert!(calls.restores.is_empty(), "nothing cached yet");
+    }
+
+    // 2. a small request in between: same slot, no restore, no save — the slot
+    //    now runs this conversation, and nothing names it any more
+    let resp = app
+        .clone()
+        .oneshot(post_json(&body("tiny aside")))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    assert_eq!(
+        mock.state.calls.lock().await.chat_bodies[1]["options"]["slot_id"],
+        0,
+        "the small request shares the only slot"
+    );
+
+    // 3. the big request again: the belief was dropped, so the restore runs
+    let resp = app
+        .clone()
+        .oneshot(post_json(&body(&big)))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    let calls = mock.state.calls.lock().await;
+    assert_eq!(
+        calls.restores,
+        vec![(0usize, kv_name(&key))],
+        "the restore must reach the backend after an untracked run"
+    );
+}
+
+#[tokio::test]
 async fn nonstream_big_request_saves_and_writes_meta() {
     let (app, mock, td) = make_app().await;
     let content = words(600); // > 500 -> "big"

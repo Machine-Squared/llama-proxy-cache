@@ -1531,7 +1531,7 @@ async fn run_pipeline(
                 }
                 Err(e) => {
                     state.sm.mark_used(g);
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                     pl.reason = Some("backend_error".into());
                     let (resp, o) = err_outcome(500, e.to_string());
@@ -1554,7 +1554,7 @@ async fn run_pipeline(
                 }
                 state.sm.report_success(g);
                 state.sm.mark_used(g);
-                state.sm.release(guard);
+                end_request(&state.sm, &state.meta_store, guard, key);
                 let status =
                     StatusCode::from_u16(sc.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                 let val = json!({ "error": err_txt });
@@ -1786,7 +1786,7 @@ async fn run_pipeline(
                         prune_cache(&cfg, &meta_store);
                     }
                 }
-                sm.release(guard);
+                end_request(&sm, &meta_store, guard, &key2);
                 tracing::info!("stream_reader_done g={g} key={} saved={ok}", short16(&key2));
                 // Result cache: a fully-streamed (not client-aborted) result
                 // is aggregated into a non-streaming completion and stored,
@@ -1837,7 +1837,7 @@ async fn run_pipeline(
                     // backend answered, so it is reachable.
                     state.sm.report_success(g);
                     state.sm.mark_used(g);
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     let body: String = body.chars().take(512).collect();
                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                     pl.reason = Some(format!("provider_http_{status}"));
@@ -1881,7 +1881,7 @@ async fn run_pipeline(
                 }
                 Err(e) => {
                     state.sm.mark_used(g);
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                     pl.reason = Some("backend_error".into());
                     let (resp, o) = err_outcome(500, e.to_string());
@@ -1890,7 +1890,7 @@ async fn run_pipeline(
                 Ok(JsonChat::NonObject) => {
                     state.sm.report_success(g);
                     state.sm.mark_used(g);
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                     pl.reason = Some("provider_non_object".into());
                     let (resp, o) = err_outcome(502, "provider non-JSON body");
@@ -1961,7 +1961,7 @@ async fn run_pipeline(
                                 }
                                 Err(b) => {
                                     let (resp, o) = *b;
-                                    state.sm.release(guard);
+                                    end_request(&state.sm, &state.meta_store, guard, key);
                                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                                     pl.reason = Some("save_failed".into());
                                     return (with_pipeline_log(resp, pl), Some(o));
@@ -1980,7 +1980,7 @@ async fn run_pipeline(
                     } else {
                         false
                     };
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     tracing::info!(
                         "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
                         short16(key),
@@ -2059,7 +2059,7 @@ async fn run_pipeline(
                                 }
                                 Err(b) => {
                                     let (resp, o) = *b;
-                                    state.sm.release(guard);
+                                    end_request(&state.sm, &state.meta_store, guard, key);
                                     pl = with_slot(pl, g, restored, restore_call, restore_ms);
                                     pl.reason = Some("save_failed".into());
                                     return (with_pipeline_log(resp, pl), Some(o));
@@ -2078,7 +2078,7 @@ async fn run_pipeline(
                     } else {
                         false
                     };
-                    state.sm.release(guard);
+                    end_request(&state.sm, &state.meta_store, guard, key);
                     tracing::info!(
                         "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
                         short16(key),
@@ -2225,6 +2225,17 @@ fn build_out_body(body: &Value, client_model: &str, is_big: bool, g: GSlot) -> V
     opts.insert("cache_prompt".into(), json!(is_big));
     out_body["options"] = Value::Object(opts);
     out_body
+}
+
+/// Release `guard` at the end of a request for `key`, forgetting the slot's
+/// KV-cache belief (and the meta store's tag for it) when the run left no
+/// tracked KV state behind — see [`SlotManager::end_request`] for what counts
+/// as tracked, and why letting the belief go stale is far more expensive than
+/// the one `action=restore` it costs.
+fn end_request(sm: &SlotManager, meta_store: &MetaStore, guard: SlotGuard, key: &str) {
+    if let Some(g) = sm.end_request(guard, key) {
+        meta_store.clear_slot(g);
+    }
 }
 
 /// `SKIP_SAVE_ON_SELF_RESTORE`: whether this request's post-request KV save
@@ -2440,7 +2451,7 @@ async fn retry_after_failure(
     tracing::warn!("chat_error g={g} key={}: {err}", short16(key));
     state.sm.report_failure(g);
     state.sm.mark_used(g);
-    state.sm.release(guard);
+    end_request(&state.sm, &state.meta_store, guard, key);
     if attempt >= 1 {
         return None;
     }
@@ -2504,7 +2515,7 @@ async fn run_pd_prefill(
                 true
             })
             .unwrap_or(false);
-    state.sm.release(guard);
+    end_request(&state.sm, &state.meta_store, guard, key);
     if save_ok {
         tracing::info!(
             "pd_prefill_done prefill_slot={prefill_slot} key={} transfer_ms={:.1}",

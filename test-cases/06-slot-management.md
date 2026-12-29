@@ -1,15 +1,17 @@
-# 6. Slot management — `src/slot_manager.rs` (52)
+# 6. Slot management — `src/slot_manager.rs` (55)
 
 [← Suite index](README.md)
 
 Part of the [lpcache regression test cases](README.md): every entry maps
-1:1 to a test function; the full suite (413 tests + 2 ignored) runs with
+1:1 to a test function; the full suite (417 tests + 2 ignored) runs with
 `cargo test --workspace`.
 
 In-memory `TestClient` backends; verifies selection (incl. the
 `SLOT_ROUTING_POLICY` routing policy), per-slot locking,
 save/restore semantics, per-slot last-KV tracking (a restore is skipped
-when the slot already runs the requested key), the backend circuit breaker,
+when the slot already runs the requested key, and that belief's
+invalidation once a run leaves the slot's KV untracked), the backend
+circuit breaker,
 the runtime drain control (drain/resume), the per-backend `kv_cache`
 flag and model-aware routing (per-backend `model_id`), and the per-basename
 KV file lock that serializes same-key save/restore wire calls across
@@ -87,6 +89,9 @@ into `cargo test` as shown above.
 | 50 | `slot_manager::tests::save_after_same_key_serialized_across_backends` | async | [L2273](../src/slot_manager.rs#L2273) | two concurrent `save_after`s of the **same key** on two backends (shared `CallTracker`, 40 ms mock calls) | peak in-flight is 1 — the per-basename lock serializes them; both saves land under `m_k1` |
 | 51 | `slot_manager::tests::restore_and_save_same_key_never_overlap` | async | [L2296](../src/slot_manager.rs#L2296) | the PD crash pair: backend 0 saves `k1` while backend 1 restores `k1` (the save is awaited until genuinely in flight) | peak in-flight is 1; the restore returns `Restored` |
 | 52 | `slot_manager::tests::saves_of_different_keys_run_in_parallel` | async | [L2328](../src/slot_manager.rs#L2328) | two concurrent saves of **different** keys on two backends | peak in-flight is 2 — the lock is per basename, not global |
+| 53 | `slot_manager::tests::end_request_forgets_kv_belief_after_untracked_run` | async | [L1609](../src/slot_manager.rs#L1609) | restore `k1` + `end_request("k1")`, then an untracked run (`acquire(None)`, released as `"small"`) | the run that neither restored nor saved clears the belief (`end_request` returns the slot, `last_kv = None`), so the next `k1` acquire re-issues the restore: two `m_k1` wire calls |
+| 54 | `slot_manager::tests::end_request_keeps_kv_belief_on_restore_save_or_matching_key` | async | [L1639](../src/slot_manager.rs#L1639) | (a) restore `k1`, release naming `k2`; (b) no restore, successful `save_after("k2")`, release naming `k2`; (c) untracked run released naming the believed key | each keeps the belief: the restore (the slot runs `k1` under `k2`'s tail), the save (which stamped `k2`), and a run that replays the believed key itself |
+| 55 | `slot_manager::tests::end_request_clears_kv_belief_when_save_does_not_land` | async | [L1668](../src/slot_manager.rs#L1668) | `k1` restored; then a run without a restore whose `save_after` gets a backend 500 | the failed save leaves the tracking at `k1` (a save attempt does not change the slot), but `end_request("k2")` clears it — nothing names the slot's KV any more |
 
 ## Coverage map — surface → tests
 
