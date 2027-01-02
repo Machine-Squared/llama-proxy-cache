@@ -520,6 +520,127 @@ async fn untracked_small_request_does_not_leave_a_stale_restore_behind() {
 }
 
 #[tokio::test]
+async fn similar_divergent_save_skip_clears_stale_restore_belief() {
+    // A and B have the same number of normalized blocks and share the first
+    // five, but diverge in the sixth. B therefore restores A and skips its
+    // save at the 0.8 similarity threshold, while still running different
+    // tokens. The next request for A must restore A for real rather than
+    // trusting the stale "already running" belief left by B's cleanup.
+    let (state, mock, td) = make_state_inner(
+        1,
+        None,
+        false,
+        DEFAULT_STREAM_QUEUE_SIZE,
+        None,
+        RoutingPolicy::default(),
+        0.8,
+    )
+    .await;
+    let app = router(state.clone());
+    let a = words(600);
+    let b = format!(
+        "{} {}",
+        words(500),
+        (0..100)
+            .map(|i| format!("other{i}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let key_a = expected_key(&a);
+    let key_b = expected_key(&b);
+    assert_ne!(key_a, key_b);
+    let body = |content: &str| {
+        json!({
+            "model": "m1",
+            "stream": false,
+            "messages": [{ "role": "user", "content": content }]
+        })
+    };
+
+    // 1. A is the first cached prompt: save it and write its meta.
+    let resp = app
+        .clone()
+        .oneshot(post_json(&body(&a)))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    assert_eq!(mock.state.saves().await.len(), 1);
+    assert!(mock.state.restores().await.is_empty());
+    assert_eq!(count_metas(&td), 1);
+
+    // 2. B restores A as a warm no-op, runs different tokens, and skips its
+    //    save because 5/6 of its blocks match. That run must invalidate A's
+    //    slot belief and meta-store tag.
+    let resp = app
+        .clone()
+        .oneshot(post_json(&body(&b)))
+        .await
+        .expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    assert_eq!(mock.state.saves().await.len(), 1, "B must skip its save");
+    assert!(
+        mock.state.restores().await.is_empty(),
+        "B's warm restore should not make a backend call"
+    );
+    assert_eq!(count_metas(&td), 1, "B must not write a meta file");
+    assert!(
+        state.meta_store.live_slot(&key_a).is_none(),
+        "B's untracked run left a stale live tag for A"
+    );
+
+    // 3. A is requested again. The cleared belief forces a real restore;
+    //    the old implementation incorrectly skipped it as already_running.
+    let resp = app.oneshot(post_json(&body(&a))).await.expect("resp");
+    assert_eq!(resp.status(), 200);
+    let _ = read_body(resp).await;
+    assert_eq!(
+        mock.state.restores().await,
+        vec![(0usize, kv_name(&key_a))],
+        "the next A request must restore after B diverged"
+    );
+    assert_eq!(mock.state.saves().await.len(), 1);
+}
+
+#[tokio::test]
+async fn rejected_save_writes_no_meta_or_live_tag() {
+    for stream in [false, true] {
+        let (mut state, mock, td) = make_state(1, None).await;
+        // Keep the rejected-save branch synchronous and independent of the
+        // production retry delay. The mock's 500 maps to SaveOutcome { ok:
+        // false }, rather than the connection-error path.
+        let sm = SlotManager::new(&state.config.backends, state.clients.clone())
+            .with_save_retry(0, Duration::ZERO);
+        state.sm = Arc::new(sm);
+        mock.state.save_status.store(500, Ordering::SeqCst);
+        let app = router(state.clone());
+        let body = json!({
+            "model": "m1",
+            "stream": stream,
+            "messages": [{ "role": "user", "content": words(600) }]
+        });
+
+        let resp = app.oneshot(post_json(&body)).await.expect("resp");
+        assert_eq!(resp.status(), 200, "stream={stream}");
+        if stream {
+            // Consuming the body also waits for the reader task's cleanup.
+            let _ = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        } else {
+            let _ = read_body(resp).await;
+        }
+
+        assert_eq!(mock.state.saves().await.len(), 1, "stream={stream}");
+        assert_eq!(count_metas(&td), 0, "rejected save wrote meta: {stream}");
+        assert_eq!(state.meta_store.len(), 0, "stream={stream}");
+        assert!(
+            state.meta_store.live().is_empty(),
+            "rejected save left a live slot tag: {stream}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn nonstream_big_request_saves_and_writes_meta() {
     let (app, mock, td) = make_app().await;
     let content = words(600); // > 500 -> "big"

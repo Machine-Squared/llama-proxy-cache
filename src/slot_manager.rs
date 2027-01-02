@@ -14,9 +14,11 @@
 //!   restore key is given. Every slot also tracks the last KV cache it is
 //!   known to be running (a successful restore or save): a restore into a
 //!   slot already running the requested key is skipped (no backend call).
-//!   [`SlotManager::end_request`] drops that belief when a request neither
-//!   restored nor saved, so a request that merely overwrote the slot's
-//!   conversation cannot leave a stale "already running" behind.
+//!   [`SlotManager::end_request_tracked`] drops that belief unless the current
+//!   request saved that exact key or completed an exact self-restore, so a
+//!   request that merely overwrote the slot's conversation cannot leave a
+//!   stale "already running" behind. The two-argument `end_request` is a
+//!   conservative cleanup for callers without that outcome.
 //! - `save_after` saves the KV cache and updates the LRU timestamp; a
 //!   failed save (backend 500 or network/other error) is retried up to
 //!   `SAVE_RETRIES` times, waiting `SAVE_RETRY_DELAY_MS` milliseconds
@@ -1001,36 +1003,48 @@ impl SlotManager {
         drop(guard);
     }
 
+    /// Conservatively release a slot without a current-request outcome.
+    ///
+    /// With no proof that this request saved `request_key` or completed an
+    /// exact self-restore, the only safe choice is to forget the old belief.
+    /// Request paths with a known outcome should use
+    /// [`SlotManager::end_request_tracked`].
+    pub fn end_request(&self, guard: SlotGuard, request_key: &str) -> Option<GSlot> {
+        self.end_request_tracked(guard, request_key, false)
+    }
+
     /// Release the slot held by `guard` at the end of a request for
     /// `request_key`, and forget what KV cache the slot is believed to be
-    /// running unless this request left a *tracked* KV state behind.
+    /// running unless this request left that exact key tracked.
     ///
-    /// The belief survives only when
-    /// - the request restored a key — or skipped the restore because the slot
-    ///   already ran it — so the slot holds that key's tokens, whatever the
-    ///   run appended on top of them, or
-    /// - the request's own KV save landed: `save_after` stamped `last_kv`
-    ///   with exactly `request_key`, so the slot runs the request's prompt.
+    /// `tracked` is true only when the current request successfully saved
+    /// `request_key`, or successfully restored `request_key` itself and skipped
+    /// its save as a self-restore. A restore of a *different* candidate is not
+    /// enough: the chat may have rewritten or diverged from that candidate, and
+    /// a similarity-based save skip does not make the old key current. Likewise,
+    /// `last_kv == request_key` from an earlier request is not proof that this
+    /// request left the key behind after an abort, error, small run, or failed
+    /// save.
     ///
     /// Anything else replaced the slot's conversation with something this
-    /// manager cannot name: a small request (`BIG_THRESHOLD_WORDS`, never
-    /// saved), a save skipped by a rule that did not restore this run, a
-    /// save that failed or never ran, an aborted or errored request, a
-    /// connection-level failure. Keeping the belief then makes the *next*
-    /// request for the old key skip its restore as `already_running` while
-    /// the slot runs unrelated tokens — the backend matches no prefix and
-    /// re-prefills the whole prompt. Forgetting it instead costs one
-    /// `action=restore` on that next request, which is the cheaper mistake
-    /// by orders of magnitude.
+    /// manager cannot name. Keeping the old belief then makes the *next* request
+    /// for that key skip its restore as `already_running` while the slot runs
+    /// unrelated tokens — the backend matches no prefix and re-prefills the
+    /// whole prompt. Forgetting it instead costs one `action=restore` on that
+    /// next request, which is the cheaper mistake by orders of magnitude.
     ///
     /// Returns the slot when a belief was dropped, so the caller can mirror
     /// the clearing wherever it tracks the same belief (the dashboard's slot
     /// tags in `app.rs`).
-    pub fn end_request(&self, guard: SlotGuard, request_key: &str) -> Option<GSlot> {
+    pub fn end_request_tracked(
+        &self,
+        guard: SlotGuard,
+        request_key: &str,
+        tracked: bool,
+    ) -> Option<GSlot> {
         let g = guard.slot;
-        let restored = matches!(guard.restored, Some(RestoreOutcome::Restored));
         let held = self.slot_kv_key(g);
-        let keep = restored || held.as_deref() == Some(request_key);
+        let keep = tracked && held.as_deref() == Some(request_key);
         drop(guard);
         if keep {
             return None;
@@ -1607,28 +1621,26 @@ mod tests {
 
     #[tokio::test]
     async fn end_request_forgets_kv_belief_after_untracked_run() {
-        // The stale-belief regression: a request that neither restored nor
-        // saved replaced the slot's conversation, so the slot no longer runs
-        // the key the manager believes it does. The belief must go — a later
-        // restore of that key may not be skipped as `already_running`, or the
-        // backend finds no matching prefix and re-prefills the whole prompt.
+        // A request that neither restored nor saved replaces the slot's
+        // conversation. The next request for the old key must restore for real.
         let (sm, raw) = make(1, 1);
         let slot = GSlot { be: 0, slot: 0 };
-        // a request for k1 restores it: the slot runs k1's tokens now
         let g = sm.acquire(Some("k1"), "m").await.unwrap();
         assert!(g.restore_call);
-        assert_eq!(sm.end_request(g, "k1"), None, "a restore keeps the belief");
+        assert_eq!(
+            sm.end_request_tracked(g, "k1", true),
+            None,
+            "an exact tracked self-restore keeps the belief"
+        );
         assert_eq!(sm.last_kv_for_test(slot), Some("k1".to_string()));
         // a small request — no restore key, and small requests never save —
-        // runs an unrelated conversation in its place
         let g = sm.acquire(None, "m").await.unwrap();
         assert_eq!(g.restored, None);
         assert_eq!(sm.end_request(g, "small"), Some(slot));
         assert_eq!(sm.last_kv_for_test(slot), None, "the belief was dropped");
-        // the next k1 request must reach the backend again, not skip
         let g = sm.acquire(Some("k1"), "m").await.unwrap();
         assert!(g.restore_call, "a cleared belief re-issues the restore");
-        assert_eq!(sm.end_request(g, "k1"), None);
+        assert_eq!(sm.end_request_tracked(g, "k1", true), None);
         assert_eq!(
             *raw[0].restores.lock().await,
             vec![(0usize, "m_k1".to_string()), (0usize, "m_k1".to_string())]
@@ -1636,32 +1648,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_request_keeps_kv_belief_on_restore_save_or_matching_key() {
-        let (sm, _raw) = make(1, 1);
+    async fn end_request_tracks_only_the_current_requests_key() {
+        let (sm, raw) = make(1, 1);
         let slot = GSlot { be: 0, slot: 0 };
-        // (a) restored the candidate k1, the request ran as its extension k2
-        // and the post-request save was skipped (self-restore / similarity):
-        // the slot still runs k1's tokens under k2's tail, so the belief —
-        // which names k1 — survives a request key it has never heard of.
+        // An exact self-restore with its save skipped is tracked.
         let g = sm.acquire(Some("k1"), "m").await.unwrap();
-        assert_eq!(sm.end_request(g, "k2"), None);
+        assert_eq!(sm.end_request_tracked(g, "k1", true), None);
         assert_eq!(sm.last_kv_for_test(slot), Some("k1".to_string()));
-        // (b) a request with no candidate that saved its own key: `save_after`
-        // stamped the belief, so a release naming that key keeps it.
+        // Restoring k1 and then running a different key with a skipped save is
+        // not tracked: k2 may have diverged from k1. The old k1 tag must go.
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert!(!g.restore_call, "the warm self-restore is a no-op");
+        assert_eq!(sm.end_request_tracked(g, "k2", false), Some(slot));
+        assert_eq!(sm.last_kv_for_test(slot), None);
+        // The next k1 request must therefore issue a real restore.
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert!(g.restore_call, "a different-key skipped save clears k1");
+        assert_eq!(sm.end_request_tracked(g, "k1", true), None);
+        // A successful save of the current request's key is tracked.
         let g = sm.acquire(None, "m").await.unwrap();
-        assert_eq!(g.restored, None);
         assert!(
             sm.save_after(slot, "k2", "m").await.unwrap().ok,
             "the mock backend accepts the save"
         );
-        assert_eq!(sm.end_request(g, "k2"), None);
+        assert_eq!(sm.end_request_tracked(g, "k2", true), None);
         assert_eq!(sm.last_kv_for_test(slot), Some("k2".to_string()));
-        // (c) a request for the very key the slot is believed to run, arriving
-        // without a restore: the run replays that key's own prompt, so the
-        // prefix the belief describes is still there.
+        // Merely naming an already-held key is not enough after an untracked
+        // run (for example, a small request or a failed save).
         let g = sm.acquire(None, "m").await.unwrap();
-        assert_eq!(sm.end_request(g, "k2"), None);
-        assert_eq!(sm.last_kv_for_test(slot), Some("k2".to_string()));
+        assert_eq!(sm.end_request_tracked(g, "k2", false), Some(slot));
+        assert_eq!(sm.last_kv_for_test(slot), None);
+        assert_eq!(
+            *raw[0].restores.lock().await,
+            vec![(0usize, "m_k1".to_string()), (0usize, "m_k1".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -1669,7 +1689,7 @@ mod tests {
         let (sm, raw) = make(1, 1);
         let slot = GSlot { be: 0, slot: 0 };
         let g = sm.acquire(Some("k1"), "m").await.unwrap();
-        assert_eq!(sm.end_request(g, "k1"), None);
+        assert_eq!(sm.end_request_tracked(g, "k1", true), None);
         raw[0]
             .save_mode
             .store(1, std::sync::atomic::Ordering::SeqCst); // the backend 500s every save

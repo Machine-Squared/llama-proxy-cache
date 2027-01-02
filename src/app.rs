@@ -1640,6 +1640,7 @@ async fn run_pipeline(
             tokio::spawn(async move {
                 let mut s = sc.stream;
                 let mut client_gone = false;
+                let mut stream_error = false;
                 // Full SSE bytes (for the result cache when enabled).
                 let mut sse_all: Vec<u8> = Vec::new();
                 let stream_t0 = Instant::now();
@@ -1691,6 +1692,7 @@ async fn run_pipeline(
                             }
                             Some(Ok(_)) => {}
                             Some(Err(e)) => {
+                                stream_error = true;
                                 tracing::warn!(
                                     "stream_reader_error g={g} key={}: {e}",
                                     short16(&key2)
@@ -1762,13 +1764,12 @@ async fn run_pipeline(
                     );
                     false
                 };
-                if cfg.backends[g.be].kv_cache && !skip_save {
-                    // Save stage (streaming): same write-through as the
-                    // non-streaming path — the meta file is written, then
-                    // mirrored in the in-memory store; the slot is tagged
-                    // only when the backend save actually landed (a 500
-                    // leaves the slot's `last_kv` untouched, like
-                    // `save_after` does).
+                let mut tracked = !client_gone && !stream_error && (ok || skip_self);
+                if cfg.backends[g.be].kv_cache && !skip_save && ok {
+                    // Save stage (streaming): only a backend save that
+                    // actually landed may be mirrored as a cache entry. A 500
+                    // leaves the slot's `last_kv` untouched, like `save_after`
+                    // does, and must not produce a meta file without its KV.
                     let meta = hashing::meta_for(
                         &key2,
                         &prefix2,
@@ -1777,16 +1778,17 @@ async fn run_pipeline(
                         &model_id2,
                     );
                     if let Err(e) = hashing::write_meta_meta(&cfg.meta_dir, &meta) {
+                        // The KV save landed, but the pair is incomplete. Be
+                        // conservative and forget the slot belief as well.
+                        tracked = false;
                         tracing::warn!("write_meta_exception key={}: {e}", short16(&key2));
                     } else {
                         meta_store.insert(meta);
-                        if ok {
-                            meta_store.set_slot(g, &key2);
-                        }
+                        meta_store.set_slot(g, &key2);
                         prune_cache(&cfg, &meta_store);
                     }
                 }
-                end_request(&sm, &meta_store, guard, &key2);
+                end_request_tracked(&sm, &meta_store, guard, &key2, tracked);
                 tracing::info!("stream_reader_done g={g} key={} saved={ok}", short16(&key2));
                 // Result cache: a fully-streamed (not client-aborted) result
                 // is aggregated into a non-streaming completion and stored,
@@ -1980,7 +1982,13 @@ async fn run_pipeline(
                     } else {
                         false
                     };
-                    end_request(&state.sm, &state.meta_store, guard, key);
+                    end_request_tracked(
+                        &state.sm,
+                        &state.meta_store,
+                        guard,
+                        key,
+                        save_ok || skip_self,
+                    );
                     tracing::info!(
                         "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
                         short16(key),
@@ -2078,7 +2086,13 @@ async fn run_pipeline(
                     } else {
                         false
                     };
-                    end_request(&state.sm, &state.meta_store, guard, key);
+                    end_request_tracked(
+                        &state.sm,
+                        &state.meta_store,
+                        guard,
+                        key,
+                        save_ok || skip_self,
+                    );
                     tracing::info!(
                         "json_done g={g} key={} saved={save_ok} is_big={is_big} dur_ms={}",
                         short16(key),
@@ -2233,7 +2247,19 @@ fn build_out_body(body: &Value, client_model: &str, is_big: bool, g: GSlot) -> V
 /// as tracked, and why letting the belief go stale is far more expensive than
 /// the one `action=restore` it costs.
 fn end_request(sm: &SlotManager, meta_store: &MetaStore, guard: SlotGuard, key: &str) {
-    if let Some(g) = sm.end_request(guard, key) {
+    end_request_tracked(sm, meta_store, guard, key, false);
+}
+
+fn end_request_tracked(
+    sm: &SlotManager,
+    meta_store: &MetaStore,
+    guard: SlotGuard,
+    key: &str,
+    tracked: bool,
+) {
+    let g = guard.slot;
+    let cleared = sm.end_request_tracked(guard, key, tracked);
+    if !tracked || cleared.is_some() {
         meta_store.clear_slot(g);
     }
 }
@@ -2512,10 +2538,10 @@ async fn run_pd_prefill(
             .map(|out| {
                 pl.prefill_slot = Some(prefill_slot);
                 pl.kv_transfer_ms = Some(out.call_ms);
-                true
+                out.ok
             })
             .unwrap_or(false);
-    end_request(&state.sm, &state.meta_store, guard, key);
+    end_request_tracked(&state.sm, &state.meta_store, guard, key, save_ok);
     if save_ok {
         tracing::info!(
             "pd_prefill_done prefill_slot={prefill_slot} key={} transfer_ms={:.1}",
@@ -2559,6 +2585,18 @@ async fn save_big(
             SharedOutcome::Json(500, json!({ "error": msg })),
         ))
     })?;
+    if !out.ok {
+        // A rejected backend save leaves the slot's previous KV belief
+        // untouched. Do not create a meta file (or tag the slot) for a KV
+        // file that was never saved; the request cleanup will clear the old
+        // belief because this run did not leave a tracked key behind.
+        tracing::info!(
+            "kv_save_rejected g={g} key={} save_ms={:.1}",
+            short16(key),
+            out.call_ms
+        );
+        return Ok(out);
+    }
     // Save stage: the meta file is written atomically, then the SAME
     // value is mirrored in the in-memory meta store (write-through —
     // the store never holds an entry the disk does not have) and the
