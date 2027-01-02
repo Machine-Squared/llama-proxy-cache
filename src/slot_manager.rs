@@ -100,9 +100,24 @@ pub struct SlotGuard {
     /// "no restore attempted" and for the skip where the slot was already
     /// running the requested KV; those make no API call).
     pub restore_ms: Option<f64>,
+    /// Shared with `SlotManager::last_kv` for this slot. An unexpected drop
+    /// (for example, a cancelled handler future) invalidates the belief
+    /// because no request cleanup had a chance to do so.
+    kv_belief: Arc<std::sync::Mutex<Option<String>>>,
+    /// Explicit release and tracked request cleanup preserve the belief;
+    /// an otherwise unobserved drop does not.
+    preserve_kv_on_drop: bool,
     /// Holds the slot lock until the guard is dropped / released.
     #[allow(dead_code)]
     permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if !self.preserve_kv_on_drop {
+            *self.kv_belief.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
 }
 
 /// The outcome of [`SlotManager::save_after`].
@@ -120,7 +135,11 @@ pub struct SaveOutcome {
 
 impl SlotGuard {
     /// Explicit release; the permit is dropped here (also released on drop).
-    pub fn release(self) {}
+    /// This low-level operation retains the previous belief semantics for
+    /// callers that use it outside a full request lifecycle.
+    pub fn release(mut self) {
+        self.preserve_kv_on_drop = true;
+    }
 }
 
 /// The tier that won in slot selection (for observability and tests): the
@@ -137,6 +156,12 @@ enum PickReason {
     Lru,
 }
 
+#[derive(Default)]
+struct SaveState {
+    attempted: bool,
+    landed_key: Option<String>,
+}
+
 pub struct SlotManager {
     clients: Vec<Arc<dyn LlamaBackend>>,
     all: Vec<GSlot>,
@@ -145,7 +170,9 @@ pub struct SlotManager {
     /// running — set by a successful restore or a successful save, cleared
     /// after a failed restore (the slot's KV state is then unknown).
     /// `None` = unknown (fresh slot, or state invalidated).
-    last_kv: Vec<std::sync::Mutex<Option<String>>>,
+    last_kv: Vec<Arc<std::sync::Mutex<Option<String>>>>,
+    /// Save outcome for the request currently holding each slot guard.
+    save_state: Vec<std::sync::Mutex<SaveState>>,
     sems: Vec<Arc<tokio::sync::Semaphore>>,
     acquire_timeout: Duration,
     /// One entry per backend: nanosecond deadline until which the backend is
@@ -212,8 +239,14 @@ impl SlotManager {
             .flat_map(|(be, c)| (0..c.n_slots).map(move |slot| GSlot { be, slot }))
             .collect();
         let last_used: Vec<AtomicU64> = all.iter().map(|_| AtomicU64::new(0)).collect();
-        let last_kv: Vec<std::sync::Mutex<Option<String>>> =
-            all.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let last_kv: Vec<Arc<std::sync::Mutex<Option<String>>>> = all
+            .iter()
+            .map(|_| Arc::new(std::sync::Mutex::new(None)))
+            .collect();
+        let save_state: Vec<std::sync::Mutex<SaveState>> = all
+            .iter()
+            .map(|_| std::sync::Mutex::new(SaveState::default()))
+            .collect();
         let sems: Vec<Arc<tokio::sync::Semaphore>> = all
             .iter()
             .map(|_| Arc::new(tokio::sync::Semaphore::new(1)))
@@ -240,6 +273,7 @@ impl SlotManager {
             all,
             last_used,
             last_kv,
+            save_state,
             sems,
             acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
             down_until,
@@ -864,11 +898,17 @@ impl SlotManager {
                 return Err(AcquireTimeout);
             }
         };
+        // A guard owns exactly one request lifecycle. Reset the save outcome
+        // after acquiring its permit so a previous request cannot be mistaken
+        // for a save made by this one.
+        *self.save_state[self.idx(g)].lock().unwrap() = SaveState::default();
         let mut guard = SlotGuard {
             slot: g,
             restored: None,
             restore_call: false,
             restore_ms: None,
+            kv_belief: Arc::clone(&self.last_kv[self.idx(g)]),
+            preserve_kv_on_drop: false,
             permit,
         };
         if let Some(key) = restore_key {
@@ -950,6 +990,11 @@ impl SlotManager {
         key: &str,
         kv_model: &str,
     ) -> Result<SaveOutcome, BackendError> {
+        {
+            let mut state = self.save_state[self.idx(g)].lock().unwrap();
+            state.attempted = true;
+            state.landed_key = None;
+        }
         let t0 = std::time::Instant::now();
         let basename = crate::hashing::kv_basename(kv_model, key);
         // Serialize KV file access across backends (see
@@ -984,6 +1029,7 @@ impl SlotManager {
             Ok(true) => {
                 self.last_used[self.idx(g)].store(now_nanos(), Ordering::SeqCst);
                 self.set_slot_kv_key(g, Some(key));
+                self.save_state[self.idx(g)].lock().unwrap().landed_key = Some(key.to_string());
                 Ok(SaveOutcome { ok: true, call_ms })
             }
             Ok(false) => {
@@ -1000,17 +1046,27 @@ impl SlotManager {
     /// [`SlotManager::end_request`] at the end of a request: it keeps the
     /// per-slot KV belief honest.
     pub fn release(&self, guard: SlotGuard) {
-        drop(guard);
+        guard.release();
     }
 
-    /// Conservatively release a slot without a current-request outcome.
+    /// Release a slot after a request using the legacy two-argument API.
     ///
-    /// With no proof that this request saved `request_key` or completed an
-    /// exact self-restore, the only safe choice is to forget the old belief.
-    /// Request paths with a known outcome should use
-    /// [`SlotManager::end_request_tracked`].
+    /// The slot's per-request save state proves whether this request saved
+    /// `request_key`. An exact self-restore with no save attempt is also safe
+    /// to retain. Anything else is conservatively forgotten. Request paths
+    /// with a known outcome should use [`SlotManager::end_request_tracked`],
+    /// especially on errors and aborts where no save outcome is available.
     pub fn end_request(&self, guard: SlotGuard, request_key: &str) -> Option<GSlot> {
-        self.end_request_tracked(guard, request_key, false)
+        let g = guard.slot;
+        let held = self.slot_kv_key(g);
+        let state = self.save_state[self.idx(g)].lock().unwrap();
+        let saved_current_key = state.landed_key.as_deref() == Some(request_key);
+        let exact_self_restore = matches!(guard.restored, Some(RestoreOutcome::Restored))
+            && held.as_deref() == Some(request_key)
+            && !state.attempted;
+        let tracked = saved_current_key || exact_self_restore;
+        drop(state);
+        self.end_request_tracked(guard, request_key, tracked)
     }
 
     /// Release the slot held by `guard` at the end of a request for
@@ -1038,24 +1094,25 @@ impl SlotManager {
     /// tags in `app.rs`).
     pub fn end_request_tracked(
         &self,
-        guard: SlotGuard,
+        mut guard: SlotGuard,
         request_key: &str,
         tracked: bool,
     ) -> Option<GSlot> {
         let g = guard.slot;
         let held = self.slot_kv_key(g);
         let keep = tracked && held.as_deref() == Some(request_key);
-        drop(guard);
-        if keep {
-            return None;
+        guard.preserve_kv_on_drop = keep;
+        if !keep && let Some(was) = &held {
+            tracing::info!(
+                "kv_belief_cleared g={g} was={} reason=untracked_run",
+                short(was)
+            );
         }
-        let was = held?;
-        self.set_slot_kv_key(g, None);
-        tracing::info!(
-            "kv_belief_cleared g={g} was={} reason=untracked_run",
-            short(&was)
-        );
-        Some(g)
+        // Drop clears the shared belief while the slot permit is still held.
+        // Do not mutate it after dropping the guard: another request may already
+        // have acquired the slot and installed a new belief by then.
+        drop(guard);
+        if keep { None } else { held.map(|_| g) }
     }
 
     #[cfg(test)]
@@ -1682,6 +1739,53 @@ mod tests {
             *raw[0].restores.lock().await,
             vec![(0usize, "m_k1".to_string()), (0usize, "m_k1".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn end_request_legacy_keeps_only_proven_current_key() {
+        let (sm, _) = make(1, 1);
+        let slot = GSlot { be: 0, slot: 0 };
+
+        // Exact self-restore with no save attempt is safe to retain.
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert_eq!(sm.end_request(g, "k1"), None);
+        assert_eq!(sm.last_kv_for_test(slot), Some("k1".to_string()));
+
+        // A different request key with a skipped save must clear the old key.
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert!(!g.restore_call);
+        assert_eq!(sm.end_request(g, "k2"), Some(slot));
+        assert_eq!(sm.last_kv_for_test(slot), None);
+
+        // A successful save of the current request's key is also safe.
+        let g = sm.acquire(None, "m").await.unwrap();
+        assert!(sm.save_after(slot, "k2", "m").await.unwrap().ok);
+        assert_eq!(sm.end_request(g, "k2"), None);
+        assert_eq!(sm.last_kv_for_test(slot), Some("k2".to_string()));
+
+        // A matching key from an earlier request is not enough after an
+        // untracked run (for example, a small request or an aborted chat).
+        let g = sm.acquire(None, "m").await.unwrap();
+        assert_eq!(sm.end_request(g, "k2"), Some(slot));
+        assert_eq!(sm.last_kv_for_test(slot), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_guard_forgets_kv_belief_without_cleanup() {
+        let (sm, _) = make(1, 1);
+        let slot = GSlot { be: 0, slot: 0 };
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert!(g.restore_call);
+        assert_eq!(sm.last_kv_for_test(slot), Some("k1".to_string()));
+
+        // Simulate a cancelled handler future dropping its guard without
+        // running end_request. The next request must not trust a stale
+        // already_running belief after the slot permit has been released.
+        drop(g);
+        assert_eq!(sm.last_kv_for_test(slot), None);
+        let g = sm.acquire(Some("k1"), "m").await.unwrap();
+        assert!(g.restore_call, "drop must force a real restore");
+        sm.release(g);
     }
 
     #[tokio::test]

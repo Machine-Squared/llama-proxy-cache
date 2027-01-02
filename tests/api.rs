@@ -827,6 +827,65 @@ async fn stream_request_passes_sse_and_saves_afterwards() {
 }
 
 #[tokio::test]
+async fn nonstream_client_cancel_forces_restore_on_next_request() {
+    let (state, mock, _td) = make_state(1, None).await;
+    let proxy = ServedProxy::serve(router(state)).await;
+    let client = reqwest::Client::new();
+    let url = format!("http://{}/v1/chat/completions", proxy.addr);
+    let content = words(600);
+    let body = json!({
+        "model": "m1",
+        "stream": false,
+        "messages": [{ "role": "user", "content": content }]
+    });
+
+    // Save the big prompt first so the slot has a real KV belief to protect.
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("prime request");
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await.expect("prime body");
+    assert_eq!(mock.state.saves().await.len(), 1);
+    assert!(mock.state.restores().await.is_empty());
+
+    // Start a warm self-restore and cancel while the backend is still producing
+    // the JSON body. Dropping the handler must invalidate the belief even
+    // though its slot permit is released by RAII.
+    mock.state.set_chat_body_delay(Duration::from_millis(1000));
+    mock.state.reset_json_bodies_produced();
+    let send = client.post(&url).json(&body).send();
+    let handle = tokio::spawn(send);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(mock.state.chat_bodies().await.len(), 2);
+    handle.abort();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        mock.state.json_bodies_produced(),
+        0,
+        "cancelled upstream request must not produce a body"
+    );
+
+    mock.state.set_chat_body_delay(Duration::ZERO);
+    let follow = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .expect("follow-up request");
+    assert_eq!(follow.status(), 200);
+    let _ = follow.bytes().await.expect("follow-up body");
+    let key = expected_key(&content);
+    assert_eq!(
+        mock.state.restores().await,
+        vec![(0usize, kv_name(&key))],
+        "the cancelled request must not leave an already_running belief"
+    );
+}
+
+#[tokio::test]
 async fn nonstream_client_cancel_aborts_upstream() {
     // Single slot + short acquire timeout: if the cancelled handler leaked
     // its slot, the follow-up request would 503 instead of 200.
